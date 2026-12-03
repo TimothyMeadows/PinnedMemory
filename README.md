@@ -123,7 +123,7 @@ var copy = secret.ToArray();
 PinnedMemory(T[] value, bool zero = true, bool locked = true, SystemType type = SystemType.Unknown)
 ```
 
-- `value`: source array copied into an internal pooled buffer.
+- `value`: source array. With `zero: false`, its logical contents are copied into the internal pooled buffer.
 - `zero`:
   - `true` (default): internal memory is zeroed immediately after allocation.
   - `false`: initial contents are preserved.
@@ -134,10 +134,10 @@ PinnedMemory(T[] value, bool zero = true, bool locked = true, SystemType type = 
 
 ### Important lifecycle semantics
 
-- Construction rents an internal buffer from `ArrayPool<T>.Shared`.
+- Construction rents and clears an internal buffer from `ArrayPool<T>.Shared`, then acquires the pin before copying any source data. A failed acquisition clears and returns the rental.
 - `Dispose()`:
   - zeroes internal memory,
-  - unlocks if locking was requested,
+  - unlocks if the OS lock succeeded,
   - frees the pin handle,
   - returns the buffer to the pool.
 
@@ -149,7 +149,7 @@ PinnedMemory(T[] value, bool zero = true, bool locked = true, SystemType type = 
 - `Read(int index)`: read one value.
 - `Write(int index, T value)`: write one value.
 - `ToArray()`: returns internal buffer reference.
-- `Clone()`: deep-copies into a new `PinnedMemory<T>`.
+- `Clone()`: copies exactly `Length` elements directly into a new owned pinned buffer.
 
 ---
 

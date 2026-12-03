@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Threading;
 
 namespace PinnedMemory;
 
@@ -32,14 +33,13 @@ public sealed class PinnedMemory<T> : IDisposable where T : struct
 
     public static IReadOnlyDictionary<Type, int> Types => s_types;
 
-    private static readonly ArrayPool<T> Pool = ArrayPool<T>.Shared;
-
     private GCHandle _handle;
     private readonly T[] _buffer;
+    private readonly ArrayPool<T> _pool;
     private readonly int _size;
     private readonly bool _locked;
     private readonly MemoryBase _memory;
-    private bool _disposed;
+    private int _disposed;
 
     public T this[int i]
     {
@@ -60,30 +60,56 @@ public sealed class PinnedMemory<T> : IDisposable where T : struct
     public int Length { get; }
 
     public PinnedMemory(T[] value, bool zero = true, bool locked = true, SystemType type = SystemType.Unknown)
+        : this((value ?? throw new ArgumentNullException(nameof(value))).AsSpan(), zero, locked, type)
     {
-        ArgumentNullException.ThrowIfNull(value);
+    }
 
+    private PinnedMemory(ReadOnlySpan<T> value, bool zero, bool locked, SystemType type)
+        : this(value, zero, locked, () => CreateMemory(type, RuntimeInformation.IsOSPlatform), ArrayPool<T>.Shared)
+    {
+    }
+
+    internal PinnedMemory(ReadOnlySpan<T> value, bool zero, bool locked, Func<MemoryBase> createMemory, ArrayPool<T> pool)
+    {
         if (!Types.TryGetValue(typeof(T), out _size))
         {
             throw new ArrayTypeMismatchException(
                 $"{nameof(T)} is not a supported pinned memory type. Supported types are: {string.Join(", ", Types.Keys.Select(t => t.Name))}");
         }
 
-        _buffer = Pool.Rent(value.Length);
-        Array.Copy(value, _buffer, value.Length);
         Length = value.Length;
-        _locked = locked;
-        _memory = CreateMemory(type, RuntimeInformation.IsOSPlatform);
+        _memory = createMemory();
+        _pool = pool;
+        _buffer = pool.Rent(Length);
+        GCHandle handle = default;
+        var pagesLocked = false;
+        try
+        {
+            // The backing array is observable through Read(). Clear the full rental,
+            // including the unused tail, before copying logical elements.
+            _buffer.AsSpan().Clear();
+            handle = GCHandle.Alloc(_buffer, GCHandleType.Pinned);
+            if (locked && Length != 0)
+            {
+                pagesLocked = _memory.Lock(handle.AddrOfPinnedObject(), ByteLength) is null;
+            }
 
-        _handle = GCHandle.Alloc(_buffer, GCHandleType.Pinned);
-        var pointer = _handle.AddrOfPinnedObject();
-        var context = new UIntPtr((uint)(_size * Length));
+            if (!zero)
+            {
+                value.CopyTo(_buffer);
+            }
 
-        if (zero)
-            _memory.Zero(pointer, context);
-        if (_locked)
-            _memory.Lock(pointer, context);
+            _locked = pagesLocked;
+            _handle = handle;
+        }
+        catch
+        {
+            ReleaseBuffer(ref handle, pagesLocked);
+            throw;
+        }
     }
+
+    private UIntPtr ByteLength => (nuint)(uint)_size * (nuint)(uint)Length;
 
     internal static SystemType ResolveSystemType(SystemType type, Func<OSPlatform, bool> isOsPlatform)
     {
@@ -143,13 +169,9 @@ public sealed class PinnedMemory<T> : IDisposable where T : struct
     {
         ThrowIfDisposed();
 
-        var buffer = new T[Length];
-        if (typeof(T).IsPrimitive)
-            Buffer.BlockCopy(_buffer, 0, buffer, 0, _buffer.Length * _size);
-        else
-            Array.Copy(_buffer, buffer, _buffer.Length);
-
-        return new PinnedMemory<T>(buffer, false);
+        var clone = new PinnedMemory<T>(_buffer.AsSpan(0, Length), zero: false, locked: true, type: SystemType.Unknown);
+        GC.KeepAlive(this);
+        return clone;
     }
 
     public T[] ToArray()
@@ -173,33 +195,35 @@ public sealed class PinnedMemory<T> : IDisposable where T : struct
 
     private void Dispose(bool disposing)
     {
-        if (_disposed)
-            return;
-
-        if (_handle.IsAllocated)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && _handle.IsAllocated)
         {
-            try
-            {
-                var pointer = _handle.AddrOfPinnedObject();
-                var context = new UIntPtr((uint)(_size * Length));
+            ReleaseBuffer(ref _handle, _locked);
+        }
+    }
 
-                _memory.Zero(pointer, context);
-                if (_locked)
-                    _memory.Unlock(pointer, context);
-            }
-            finally
+    private void ReleaseBuffer(ref GCHandle handle, bool pagesLocked)
+    {
+        try
+        {
+            _buffer.AsSpan().Clear();
+            if (pagesLocked)
             {
-                _handle.Free();
-                Pool.Return(_buffer, clearArray: true);
+                _memory.Unlock(handle.AddrOfPinnedObject(), ByteLength);
             }
         }
-
-        _disposed = true;
+        finally
+        {
+            if (handle.IsAllocated)
+            {
+                handle.Free();
+            }
+            _pool.Return(_buffer, clearArray: true);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfDisposed()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
     }
 }
