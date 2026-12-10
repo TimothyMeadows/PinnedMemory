@@ -21,6 +21,8 @@ It is designed for scenarios such as:
 - [Quick start](#quick-start)
 - [API behavior at a glance](#api-behavior-at-a-glance)
 - [Usage patterns](#usage-patterns)
+- [Upgrading to 2.0.2](#upgrading-to-202)
+- [Security audit and review](#security-audit-and-review)
 - [Security and correctness best practices](#security-and-correctness-best-practices)
 - [Performance notes](#performance-notes)
 - [Common pitfalls](#common-pitfalls)
@@ -188,6 +190,30 @@ using var text = new PinnedMemory<char>(new[] { 's', 'e', 'c', 'r', 'e', 't' }, 
 ```
 
 Prefer `char[]`/`byte[]` over `string` when handling secrets.
+
+---
+
+## Upgrading to 2.0.2
+
+Update the package reference to `2.0.2`. Use `Length` to determine how many
+elements to read from the pooled backing array. `Clone()` gives the clone
+its own buffer and disposal lifetime. Dispose both owners and release all
+borrowed references when their owner is disposed.
+
+## Security audit and review
+
+The ML-KEM.NetCore re-audit found that `Clone()` copied the full pool rental
+into a logical-length buffer. Expanded-key clones could throw, and smaller
+clones could leave a temporary secret copy without explicit cleanup.
+Version 2.0.2 copies only the logical elements directly into the destination.
+Construction acquires the pin before copying secret data and clears and
+returns the rental on failure. Disposal clears the full rental and unlocks
+pages after a successful OS lock. [Audit follow-up and code review](https://github.com/TimothyMeadows/PinnedMemory/pull/5) · [Broader re-audit](https://github.com/TimothyMeadows/ML-KEM.NetCore/pull/3)
+
+The review verified clones at 32, 1632, 2400 and 3168 bytes, independent
+disposal, and cleanup after injected acquisition failure. Both Linux and
+Windows x64 passed all 18 Release tests. OS page locking remains best effort.
+[Passing CI](https://github.com/TimothyMeadows/PinnedMemory/actions/runs/47205355880)
 
 ---
 
